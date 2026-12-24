@@ -1,163 +1,75 @@
+# Wundergroundpws
 
-The `wundergroundpws` platform uses [Weather Underground](http://www.wunderground.com) as a source for current weather information.
+The `wundergroundpws` platform provides location-based current conditions and
+five-day forecasts from [Weather Underground](https://www.wunderground.com/).
+It no longer uses a personal weather station (PWS) configuration.
 
-Free API keys are only issued to registered and active Weather Underground personal weather station users.
+## Configuration
 
-To use this sensor, you need to enter your personal weather station API key and Station ID in configuration.yaml.
+This version is configured from the Home Assistant UI; the old YAML platform
+setup has been removed.
 
-To get a free API key:
-1) You must have a personal weather station registered and uploading data to Weather Underground
-    
-    a) Join weather Underground
-    
-    b) Sign In
-    
-    c) My Profile -> My Weather Stations
-    
-    d) Add a New PWS
-2) get API key at  https://www.wunderground.com/member/api-keys
+1. Go to **Settings → Devices & services → Add integration → Wundergroundpws**.
+2. Enter a city, address, or other location. There is no default location.
+3. All sensors are selected by default; deselect any you do not want, and
+   optionally choose a response language.
 
-Please consider this when using the following information.
+When you submit the config flow, the integration resolves the location once and
+stores its place ID and display label in the config entry. Sensor updates use
+that cached place ID and do not repeat the location search. If an entry is missing
+cached location metadata, setup resolves it once and saves it for later setups.
 
-Current conditions are generated from the wundergroundpws configured pws_id.
+The old `api_key`, `pws_id`, `numeric_precision`, `latitude`, and `longitude`
+settings are not used by this version.
 
-Forecast is generated from the HA configured latitude/longitude.
+> **API-key note:** Weather Underground's API endpoints still require its public
+> website key when called without credentials. This integration embeds the same
+> website key used by `wunderground_forecast.py`, so you do not need to configure
+> an API key yourself. It is not a genuinely keyless API.
 
+Current conditions are location-based observations, not observations from a
+personal weather station. The location-based endpoint does not provide the PWS
+`stationID`, `solarRadiation`, or `elev` values, so those sensors are unavailable.
 
+## Monitored conditions
 
-To add Wunderground to your installation, add the following to your `configuration.yaml` file:
+The following condition names can be selected in the config flow.
 
-```yaml
-# Example configuration.yaml entry
-sensor:
-  - platform: wundergroundpws
-    api_key: YOUR_API_KEY
-    pws_id: YOUR_STATION_ID
-    numeric_precision: none
-    monitored_conditions:
-      - temp
-      - dewpt
-      - heatIndex
-```        
-Description of terms and variables
-```yaml
-    api_key:
-      description: The API key for Weather Underground. See above for details.
-      required: true
-      type: string
-    pws_id:
-      description: "You must enter a Personal Weather Station ID. The station id will be used to display current weather conditions."
-      required: true
-      type: string
-    numeric_precision:
-        description: Required - Show PWS data as integer or decimal
-        required: true - Value of 'none' or 'decimal'
-        type: string
-    lang:
-      description: Specify the language that the API returns. The current list of all Wunderground language codes is available  at https://docs.google.com/document/d/13HTLgJDpsb39deFzk_YCQ5GoGoZCO_cRYzIxbwvgJLI/edit#). If not specified, it defaults to English (en-US).
-      required: false
-      type: string
-      default: en-US
-    latitude:
-      description: Latitude coordinate for weather forecast (required if **longitude** is specified).
-      required: false
-      type: string
-      default: Coordinates defined in your `configuration.yaml`
-    longitude:
-      description: Longitude coordinate for weather forecast (required if **latitude** is specified).
-      required: false
-      type: string
-      default: Coordinates defined in your `configuration.yaml`
-    monitored_conditions:
-      description: Conditions to display in the frontend. The following conditions can be monitored.
-      required: true
-      type: list
-      default: symbol
-      keys:
-        (generated from PWS)
-        stationID:
-          description: Your personal weather station (PWS) ID
-        solarRadiation:
-          description: Current levels of solar radiation
-        neighborhood:
-          description: WU PWS reference name
-        obsTimeLocal:
-          description: Text summary of local observation time
-        uv:
-          description: Current levels of UV radiation. See [here](https://www.wunderground.com/resources/health/uvindex.asp) for explanation.
-        winddir:
-          description: Wind degrees
-        windDirectionName:
-          description: Wind cardinal direction (N,S,E,W, etc)
-        humidity:
-          description: Relative humidity                  
-        dewpt:
-          description: Temperature below which water droplets begin to condense and dew can form
-        heatIndex:
-          description: Heat index (combined effects of the temperature and humidity of the air)
-        windChill:
-          description: Wind Chill (combined effects of the temperature and wind)      
-        elev:
-          description: Elevation
-        precipTotal:
-          description: Today Total precipitation
-        precipRate:
-          description: Rain intensity
-        pressure:
-          description: Atmospheric air pressure
-        temp:
-          description: Current temperature
-        windGust:
-          description: Wind gusts speed
-        windSpeed:
-          description: Current wind speed
-        (generated from lat/lon forecast)        
-        precip_1d:
-          description: "[<sup>[1d]</sup>](#1d): Forecasted precipitation intensity"
-        precip_chance_1d:
-          description: "[<sup>[1d]</sup>](#1d): Forecasted precipitation probability in %"      
-        temp_high_1d:
-          description: "[<sup>[1d]</sup>](#1d): Forecasted high temperature"
-        temp_low_1d:
-          description: "[<sup>[1d]</sup>](#1d): Forecasted low temperature"
-        wind_1d:
-          description: "[<sup>[1d]</sup>](#1d): Forecasted wind speed"
-        weather_1d:
-          description: "[<sup>[12h]</sup>](#12h): A human-readable weather forecast of Day"
-        weather_1n:
-          description: "[<sup>[12h]</sup>](#12h): A human-readable weather forecast of Night"      
-```
+### Current conditions
 
-All the conditions listed above will be updated every 5 minutes.
+- `neighborhood`: resolved location name
+- `obsTimeLocal`: local observation time
+- `humidity`: relative humidity
+- `stationID`: unavailable with location-based observations
+- `solarRadiation`: unavailable with location-based observations
+- `uv`: UV index
+- `winddir`: wind direction in degrees
+- `windDirectionName`: wind direction as a cardinal direction
+- `today_summary`: current day forecast summary
+- `elev`: unavailable with location-based observations
+- `dewpt`: dew point
+- `heatIndex`: heat index
+- `windChill`: wind chill
+- `precipRate`: precipitation for the last hour
+- `precipTotal`: precipitation for the last 24 hours
+- `pressure`: altimeter pressure
+- `temp`: temperature
+- `windGust`: wind gust
+- `windSpeed`: wind speed
 
-Conditions above marked with <a name="1d">[1d]</a> are daily forecasts. To get forecast for different day, replace the number
-in `_1d_` part of the sensor name. Valid values are from `1` to `5`.
+### Daily and nightly forecasts
 
-Conditions above marked with <a name="1n">[1n]</a> are nightly forecasts. To get forecast for different night, replace the number
-in `_1n_` part of the sensor name. Valid values are from `1` to `5`.
+Forecast sensors use `_1d` through `_5d` for days and `_1n` through `_5n` for
+nights. For example:
 
-```yaml
-sensor:
-  - platform: wunderground
-    api_key: YOUR_API_KEY
-    pws_id: YOUR_STATION_ID
-    monitored_conditions:
-      - weather_1d
-      - weather_1n
-      - weather_2d
-      - weather_2n
-      - weather_3d
-      - weather_3n
-      - weather_4d
-      - weather_4n
-```
-<p class='note warning'>
-Note: While the platform is called “wundergroundpws” the sensors will show up in Home Assistant as “WUPWS” (eg: sensor.wupws_weather_1d).
-</p>
+- `weather_1d` and `weather_1n`: narrative and weather conditions for today
+- `temp_high_1d`: today's high temperature
+- `temp_low_1d`: today's low temperature
+- `wind_1d`: average wind speed
+- `precip_1d`: forecast precipitation amount
+- `precip_chance_1d`: forecast precipitation probability
 
-Note that the Weather Underground sensor is added to the entity_registry, so second and subsequent Personal Weather Station ID (pws_id) will have their monitored conditions suffixed with an index number e.g.
+Replace the day number to select another forecast period, for example
+`weather_3d`, `temp_high_4d`, or `precip_chance_5n`.
 
-```yaml
-    - sensor.wupws_weather_1d_metric_2
-```
-Additional details about the API are available [here](https://docs.google.com/document/d/1eKCnKXI9xnoMGRRzOL1xPCBihNV2rOet08qpE_gArAY/edit).
+All conditions are updated every five minutes.

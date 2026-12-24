@@ -4,19 +4,13 @@ Support for WUndergroundPWS weather service.
 For more details about this platform, please refer to the documentation at
 https://github.com/cytech/Home-Assistant-wundergroundpws
 """
-import asyncio
 from datetime import timedelta
 import logging
 import re
 
-import aiohttp
-import async_timeout
-import voluptuous as vol
-
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.typing import ConfigType
 from homeassistant.components import sensor
-from homeassistant.components.sensor import PLATFORM_SCHEMA
 from homeassistant.const import (
     ATTR_ATTRIBUTION,
     CONF_MONITORED_CONDITIONS,
@@ -27,29 +21,25 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfVolumetricFlux,
 )
-from homeassistant.exceptions import PlatformNotReady
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity import Entity
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import Throttle
-import homeassistant.helpers.config_validation as cv
 from homeassistant.util.unit_system import METRIC_SYSTEM
+
+from .api import WUndergroundAPI, WeatherUndergroundError
+from .const import (
+    CONF_LANG,
+    CONF_LOCATION,
+    CONF_LOCATION_LABEL,
+    CONF_PLACE_ID,
+    DEFAULT_LANG,
+)
 
 # import homeassistant.config as config
 
-_LOCATION_SEARCH = 'https://api.weather.com/v3/location/search'
-_RESOURCECURRENT = 'https://api.weather.com/v3/wx/observations/current'
-_RESOURCEFORECAST = 'https://api.weather.com/v3/wx/forecast/daily/5day'
-# Weather Underground's public website key is required by these endpoints.
-# It is embedded here, not requested in the integration configuration. The
-# endpoints are not truly keyless when called without this key.
-_WEBSITE_API_KEY = 'f6d2efe5720d47ea92efe5720df7eaa8'
 _LOGGER = logging.getLogger(__name__)
 
 CONF_ATTRIBUTION = "Data provided by the WUnderground weather service"
-CONF_LOCATION = 'location'
-CONF_LANG = 'lang'
-
-DEFAULT_LANG = 'en-US'
 
 MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=5)
 
@@ -60,13 +50,6 @@ SPEEDUNIT = 3
 PRESSUREUNIT = 4
 RATE = 5
 PERCENTAGEUNIT = 6
-
-
-def _first_value(values, default=None):
-    """Return the first item from an API parallel-array field."""
-    if isinstance(values, list) and values and values[0] is not None:
-        return values[0]
-    return default
 
 
 # Helper classes for declaring sensor configurations
@@ -389,18 +372,14 @@ LANG_CODES = [
     'th-TH', 'tk-TM', 'tl-PH', 'tr-TR', 'uk-UA', 'ur-PK', 'uz-UZ', 'vi-VN', 'zh-CN', 'zh-HK', 'zh-TW'
 ]
 
-PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
-    vol.Required(CONF_LOCATION): vol.All(cv.string, vol.Length(min=1)),
-    vol.Optional(CONF_LANG, default=DEFAULT_LANG): vol.All(vol.In(LANG_CODES)),
-    vol.Required(CONF_MONITORED_CONDITIONS):
-        vol.All(cv.ensure_list, vol.Length(min=1), [vol.In(SENSOR_TYPES)])
-})
-
-
-async def async_setup_platform(hass: HomeAssistant, config: ConfigType,
-                               async_add_entities, discovery_info=None):
-    """Set up location-based WUnderground sensors."""
-    location = config[CONF_LOCATION].strip()
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities
+) -> None:
+    """Set up WUnderground sensors from a config entry."""
+    location = entry.data[CONF_LOCATION]
+    lang = entry.data.get(CONF_LANG, DEFAULT_LANG)
+    place_id = entry.data.get(CONF_PLACE_ID)
+    location_label = entry.data.get(CONF_LOCATION_LABEL, location)
 
     if hass.config.units is METRIC_SYSTEM:
         unit_system_api = 'm'
@@ -409,24 +388,53 @@ async def async_setup_platform(hass: HomeAssistant, config: ConfigType,
         unit_system_api = 'e'
         unit_system = 'imperial'
 
+    api = WUndergroundAPI(hass)
+    if not place_id:
+        # This fallback is only for entries created without cached location
+        # metadata. The resolved values are saved for all subsequent setups.
+        try:
+            place_id, location_label = await api.async_resolve_location(
+                location, lang
+            )
+        except WeatherUndergroundError as err:
+            _LOGGER.error(
+                "Could not resolve WUnderground location %s: %s",
+                location,
+                err,
+            )
+            raise ConfigEntryNotReady from err
+        hass.config_entries.async_update_entry(
+            entry,
+            data={
+                **entry.data,
+                CONF_PLACE_ID: place_id,
+                CONF_LOCATION_LABEL: location_label,
+            },
+        )
+
     rest = WUndergroundData(
-        hass, location, unit_system_api, unit_system, config.get(CONF_LANG))
+        hass,
+        place_id,
+        location_label,
+        unit_system_api,
+        unit_system,
+        lang,
+        api=api,
+    )
 
-    try:
-        await rest.async_resolve_location()
-    except (ValueError, asyncio.TimeoutError, aiohttp.ClientError) as err:
-        _LOGGER.error("Could not resolve WUnderground location %s: %s",
-                      location, repr(err))
-        raise PlatformNotReady
-
-    sensors = []
-    for variable in config[CONF_MONITORED_CONDITIONS]:
-        sensors.append(WUndergroundSensor(hass, rest, variable,
-                                          rest.place_id))
+    monitored_conditions = entry.data.get(
+        CONF_MONITORED_CONDITIONS, SENSOR_TYPES
+    )
+    if isinstance(monitored_conditions, str):
+        monitored_conditions = [monitored_conditions]
+    sensors = [
+        WUndergroundSensor(hass, rest, variable, rest.place_id)
+        for variable in monitored_conditions
+    ]
 
     await rest.async_update()
     if not rest.data:
-        raise PlatformNotReady
+        raise ConfigEntryNotReady
 
     async_add_entities(sensors, True)
 
@@ -542,21 +550,21 @@ class WUndergroundSensor(Entity):
 
 
 class WUndergroundData:
-    """Get location-based current conditions and forecasts from WUnderground."""
+    """Fetch and normalize data using a cached location place ID."""
 
-    def __init__(self, hass, location, unit_system_api, unit_system, lang):
-        """Initialize the data object for a configured location."""
+    def __init__(self, hass, place_id, location_label, unit_system_api,
+                 unit_system, lang, api=None):
+        """Initialize the data object with cached location metadata."""
         self._hass = hass
-        self._location = location
-        self._place_id = None
-        self._location_label = location
+        self._place_id = place_id
+        self._location_label = location_label
         self._unit_system_api = unit_system_api
         self.unit_system = unit_system
         self.units_of_measurement = None
         self._lang = lang
         self._features = set()
         self.data = None
-        self._session = async_get_clientsession(self._hass)
+        self._api = api or WUndergroundAPI(hass)
 
         if unit_system_api == 'm':
             self.units_of_measurement = (UnitOfTemperature.CELSIUS, UnitOfLength.MILLIMETERS, UnitOfLength.METERS, UnitOfSpeed.KILOMETERS_PER_HOUR,
@@ -567,67 +575,12 @@ class WUndergroundData:
 
     @property
     def place_id(self):
-        """Return the resolved Weather Underground place ID."""
+        """Return the cached Weather Underground place ID."""
         return self._place_id
 
     def request_feature(self, feature):
         """Register feature to be fetched from WU API."""
         self._features.add(feature)
-
-    def _request_params(self):
-        """Build parameters shared by current and forecast requests."""
-        return {
-            'placeid': self._place_id,
-            'units': self._unit_system_api,
-            'language': self._lang,
-            'format': 'json',
-            'apiKey': _WEBSITE_API_KEY,
-        }
-
-    async def _async_get_json(self, url, params):
-        """Fetch and validate one JSON response."""
-        headers = {
-            'Accept': 'application/json',
-            'Accept-Encoding': 'gzip',
-            'Referer': 'https://www.wunderground.com/',
-        }
-        async with async_timeout.timeout(10):
-            async with self._session.get(url, params=params, headers=headers) as response:
-                if response.status >= 400:
-                    detail = await response.text()
-                    raise ValueError(
-                        f'Weather API returned HTTP {response.status}: {detail[:300]}')
-                result = await response.json()
-
-        if not isinstance(result, dict):
-            raise ValueError('Weather API returned a non-object response')
-        return result
-
-    async def async_resolve_location(self):
-        """Resolve a city, address, or other location to a place ID."""
-        if self._place_id is not None:
-            return
-
-        result = await self._async_get_json(_LOCATION_SEARCH, {
-            'query': self._location,
-            'language': self._lang,
-            'format': 'json',
-            'apiKey': _WEBSITE_API_KEY,
-        })
-        locations = result.get('location')
-        if not isinstance(locations, dict):
-            raise ValueError(f'No location found for {self._location!r}')
-
-        place_id = _first_value(locations.get('placeId'))
-        if not place_id:
-            raise ValueError(f'No place ID found for {self._location!r}')
-        self._place_id = str(place_id)
-
-        address = _first_value(locations.get('address'))
-        name = _first_value(locations.get('displayName'), self._location)
-        context = _first_value(locations.get('displayContext'))
-        self._location_label = address or ', '.join(
-            part for part in (name, context) if part)
 
     def _normalize_current(self, current):
         """Adapt flat location observations to the legacy sensor mapping."""
@@ -658,15 +611,11 @@ class WUndergroundData:
 
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
     async def async_update(self):
-        """Get the latest location-based current and forecast data."""
+        """Fetch current and forecast data without repeating location lookup."""
         try:
-            await self.async_resolve_location()
-            params = self._request_params()
-            result_current = await self._async_get_json(_RESOURCECURRENT, params)
-            result_forecast = await self._async_get_json(_RESOURCEFORECAST, params)
-
-            if not result_current or not result_forecast:
-                raise ValueError('Empty current or forecast result')
+            result_current, result_forecast = await self._api.async_get_weather(
+                self._place_id, self._unit_system_api, self._lang
+            )
 
             # Keep the daypart shape expected by the existing sensor configs.
             if isinstance(result_forecast.get('daypart'), dict):
@@ -677,7 +626,5 @@ class WUndergroundData:
                 **result_forecast,
                 **self._normalize_current(result_current),
             }
-        except ValueError as err:
-            _LOGGER.error("Check WUnderground API %s", err.args)
-        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
-            _LOGGER.error("Error fetching WUnderground data: %s", repr(err))
+        except WeatherUndergroundError as err:
+            _LOGGER.error("Error fetching WUnderground data: %s", err)

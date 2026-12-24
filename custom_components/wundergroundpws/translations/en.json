@@ -1,0 +1,28 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add Weather Underground location",
+        "description": "Choose a location. All sensors are selected by default; deselect any you do not want.",
+        "data": {
+          "location": "Location",
+          "monitored_conditions": "Sensors",
+          "lang": "Language"
+        },
+        "data_description": {
+          "location": "A city, address, or other location to resolve.",
+          "monitored_conditions": "Choose one or more sensors.",
+          "lang": "Language used for API responses."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to Weather Underground. Try again later.",
+      "invalid_location": "No matching location was found. Check the location and try again.",
+      "invalid_sensors": "Select at least one sensor."
+    },
+    "abort": {
+      "already_configured": "This location is already configured."
+    }
+  }
+}
