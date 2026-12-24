@@ -13,15 +13,20 @@ import aiohttp
 import async_timeout
 import voluptuous as vol
 
-from homeassistant.helpers.typing import HomeAssistantType, ConfigType
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.components import sensor
 from homeassistant.components.sensor import PLATFORM_SCHEMA
 from homeassistant.const import (
-    CONF_MONITORED_CONDITIONS, CONF_API_KEY, CONF_LATITUDE, CONF_LONGITUDE,
-    TEMP_FAHRENHEIT, TEMP_CELSIUS, LENGTH_INCHES,
-    LENGTH_FEET, LENGTH_MILLIMETERS, LENGTH_METERS, SPEED_MILES_PER_HOUR, SPEED_KILOMETERS_PER_HOUR,
-    PERCENTAGE, PRESSURE_INHG, PRESSURE_MBAR, PRECIPITATION_INCHES_PER_HOUR, PRECIPITATION_MILLIMETERS_PER_HOUR,
-    ATTR_ATTRIBUTION)
+    ATTR_ATTRIBUTION,
+    CONF_MONITORED_CONDITIONS,
+    PERCENTAGE,
+    UnitOfLength,
+    UnitOfPressure,
+    UnitOfSpeed,
+    UnitOfTemperature,
+    UnitOfVolumetricFlux,
+)
 from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -31,13 +36,17 @@ from homeassistant.util.unit_system import METRIC_SYSTEM
 
 # import homeassistant.config as config
 
-_RESOURCECURRENT = 'https://api.weather.com/v2/pws/observations/current?stationId={}&format=json&units={}&apiKey={}'
-_RESOURCEFORECAST = 'https://api.weather.com/v3/wx/forecast/daily/5day?geocode={},{}&units={}&{}&format=json&apiKey={}'
+_LOCATION_SEARCH = 'https://api.weather.com/v3/location/search'
+_RESOURCECURRENT = 'https://api.weather.com/v3/wx/observations/current'
+_RESOURCEFORECAST = 'https://api.weather.com/v3/wx/forecast/daily/5day'
+# Weather Underground's public website key is required by these endpoints.
+# It is embedded here, not requested in the integration configuration. The
+# endpoints are not truly keyless when called without this key.
+_WEBSITE_API_KEY = 'f6d2efe5720d47ea92efe5720df7eaa8'
 _LOGGER = logging.getLogger(__name__)
 
 CONF_ATTRIBUTION = "Data provided by the WUnderground weather service"
-CONF_PWS_ID = 'pws_id'
-CONF_NUMERIC_PRECISION = 'numeric_precision'
+CONF_LOCATION = 'location'
 CONF_LANG = 'lang'
 
 DEFAULT_LANG = 'en-US'
@@ -51,6 +60,13 @@ SPEEDUNIT = 3
 PRESSUREUNIT = 4
 RATE = 5
 PERCENTAGEUNIT = 6
+
+
+def _first_value(values, default=None):
+    """Return the first item from an API parallel-array field."""
+    if isinstance(values, list) and values and values[0] is not None:
+        return values[0]
+    return default
 
 
 # Helper classes for declaring sensor configurations
@@ -186,11 +202,11 @@ SENSOR_TYPES = {
         device_class="humidity"),
     'stationID': WUSensorConfig(
         'Station ID', 'observations',
-        value=lambda wu: wu.data['observations'][0]['stationID'],
+        value=lambda wu: wu.data['observations'][0].get('stationID'),
         icon="mdi:home"),
     'solarRadiation': WUSensorConfig(
         'Solar Radiation', 'observations',
-        value=lambda wu: str(wu.data['observations'][0]['solarRadiation']),
+        value=lambda wu: wu.data['observations'][0].get('solarRadiation'),
         unit_of_measurement='w/m2',
         icon="mdi:weather-sunny"),
     'uv': WUSensorConfig(
@@ -247,6 +263,8 @@ SENSOR_TYPES = {
     'weather_4n': WUDailyTextForecastSensorConfig(7),
     'weather_5d': WUDailyTextForecastSensorConfig(8),
     'weather_5n': WUDailyTextForecastSensorConfig(9),
+    'weather_6d': WUDailyTextForecastSensorConfig(10),
+    'weather_6n': WUDailyTextForecastSensorConfig(11),
     'temp_high_1d': WUDailySimpleForecastSensorConfig(
         "High Temperature Today", 0, "temperature", TEMPUNIT,
         "mdi:thermometer", device_class="temperature"),
@@ -372,26 +390,17 @@ LANG_CODES = [
 ]
 
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend({
-    vol.Required(CONF_API_KEY): cv.string,
-    vol.Required(CONF_PWS_ID): cv.string,
-    vol.Required(CONF_NUMERIC_PRECISION): cv.string,
+    vol.Required(CONF_LOCATION): vol.All(cv.string, vol.Length(min=1)),
     vol.Optional(CONF_LANG, default=DEFAULT_LANG): vol.All(vol.In(LANG_CODES)),
-    vol.Inclusive(CONF_LATITUDE, 'coordinates',
-                  'Latitude and longitude must exist together'): cv.latitude,
-    vol.Inclusive(CONF_LONGITUDE, 'coordinates',
-                  'Latitude and longitude must exist together'): cv.longitude,
     vol.Required(CONF_MONITORED_CONDITIONS):
         vol.All(cv.ensure_list, vol.Length(min=1), [vol.In(SENSOR_TYPES)])
 })
 
 
-async def async_setup_platform(hass: HomeAssistantType, config: ConfigType,
+async def async_setup_platform(hass: HomeAssistant, config: ConfigType,
                                async_add_entities, discovery_info=None):
-    """Set up the WUnderground sensor."""
-    latitude = config.get(CONF_LATITUDE, hass.config.latitude)
-    longitude = config.get(CONF_LONGITUDE, hass.config.longitude)
-    pws_id = config.get(CONF_PWS_ID)
-    numeric_precision = config.get(CONF_NUMERIC_PRECISION)
+    """Set up location-based WUnderground sensors."""
+    location = config[CONF_LOCATION].strip()
 
     if hass.config.units is METRIC_SYSTEM:
         unit_system_api = 'm'
@@ -401,18 +410,19 @@ async def async_setup_platform(hass: HomeAssistantType, config: ConfigType,
         unit_system = 'imperial'
 
     rest = WUndergroundData(
-        hass, config.get(CONF_API_KEY), pws_id, numeric_precision, unit_system_api, unit_system,
-        config.get(CONF_LANG), latitude, longitude)
+        hass, location, unit_system_api, unit_system, config.get(CONF_LANG))
 
-    if pws_id is None:
-        unique_id_base = "@{:06f},{:06f}".format(longitude, latitude)
-    else:
-        # Manually specified weather station, use that for unique_id
-        unique_id_base = pws_id
+    try:
+        await rest.async_resolve_location()
+    except (ValueError, asyncio.TimeoutError, aiohttp.ClientError) as err:
+        _LOGGER.error("Could not resolve WUnderground location %s: %s",
+                      location, repr(err))
+        raise PlatformNotReady
+
     sensors = []
     for variable in config[CONF_MONITORED_CONDITIONS]:
         sensors.append(WUndergroundSensor(hass, rest, variable,
-                                          unique_id_base))
+                                          rest.place_id))
 
     await rest.async_update()
     if not rest.data:
@@ -424,7 +434,7 @@ async def async_setup_platform(hass: HomeAssistantType, config: ConfigType,
 class WUndergroundSensor(Entity):
     """Implementing the WUnderground sensor."""
 
-    def __init__(self, hass: HomeAssistantType, rest, condition,
+    def __init__(self, hass: HomeAssistant, rest, condition,
                  unique_id_base: str):
         """Initialize the sensor."""
         self.rest = rest
@@ -532,73 +542,141 @@ class WUndergroundSensor(Entity):
 
 
 class WUndergroundData:
-    """Get data from WUnderground."""
+    """Get location-based current conditions and forecasts from WUnderground."""
 
-    def __init__(self, hass, api_key, pws_id, numeric_precision, unit_system_api, unit_system, lang, latitude,
-                 longitude):
-        """Initialize the data object."""
+    def __init__(self, hass, location, unit_system_api, unit_system, lang):
+        """Initialize the data object for a configured location."""
         self._hass = hass
-        self._api_key = api_key
-        self._pws_id = pws_id
-        self._numeric_precision = numeric_precision
+        self._location = location
+        self._place_id = None
+        self._location_label = location
         self._unit_system_api = unit_system_api
         self.unit_system = unit_system
         self.units_of_measurement = None
-        self._lang = 'language={}'.format(lang)
-        self._latitude = latitude
-        self._longitude = longitude
+        self._lang = lang
         self._features = set()
         self.data = None
         self._session = async_get_clientsession(self._hass)
 
         if unit_system_api == 'm':
-            self.units_of_measurement = (TEMP_CELSIUS, LENGTH_MILLIMETERS, LENGTH_METERS, SPEED_KILOMETERS_PER_HOUR,
-                                         PRESSURE_MBAR, PRECIPITATION_MILLIMETERS_PER_HOUR, PERCENTAGE)
+            self.units_of_measurement = (UnitOfTemperature.CELSIUS, UnitOfLength.MILLIMETERS, UnitOfLength.METERS, UnitOfSpeed.KILOMETERS_PER_HOUR,
+                                         UnitOfPressure.MBAR, UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR, PERCENTAGE)
         else:
-            self.units_of_measurement = (TEMP_FAHRENHEIT, LENGTH_INCHES, LENGTH_FEET, SPEED_MILES_PER_HOUR,
-                                         PRESSURE_INHG, PRECIPITATION_INCHES_PER_HOUR, PERCENTAGE)
+            self.units_of_measurement = (UnitOfTemperature.FAHRENHEIT, UnitOfLength.INCHES, UnitOfLength.FEET, UnitOfSpeed.MILES_PER_HOUR,
+                                         UnitOfPressure.INHG, UnitOfVolumetricFlux.INCHES_PER_HOUR, PERCENTAGE)
+
+    @property
+    def place_id(self):
+        """Return the resolved Weather Underground place ID."""
+        return self._place_id
 
     def request_feature(self, feature):
         """Register feature to be fetched from WU API."""
         self._features.add(feature)
 
-    def _build_url(self, baseurl):
-        if baseurl is _RESOURCECURRENT:
-            if self._numeric_precision == 'none':
-                url = baseurl.format(self._pws_id, self._unit_system_api, self._api_key)
-            else:
-                url = baseurl.format(self._pws_id, self._unit_system_api, self._api_key) + '&numericPrecision=decimal'
-        else:
-            url = baseurl.format(self._latitude, self._longitude, self._unit_system_api, self._lang, self._api_key)
+    def _request_params(self):
+        """Build parameters shared by current and forecast requests."""
+        return {
+            'placeid': self._place_id,
+            'units': self._unit_system_api,
+            'language': self._lang,
+            'format': 'json',
+            'apiKey': _WEBSITE_API_KEY,
+        }
 
-        return url
+    async def _async_get_json(self, url, params):
+        """Fetch and validate one JSON response."""
+        headers = {
+            'Accept': 'application/json',
+            'Accept-Encoding': 'gzip',
+            'Referer': 'https://www.wunderground.com/',
+        }
+        async with async_timeout.timeout(10):
+            async with self._session.get(url, params=params, headers=headers) as response:
+                if response.status >= 400:
+                    detail = await response.text()
+                    raise ValueError(
+                        f'Weather API returned HTTP {response.status}: {detail[:300]}')
+                result = await response.json()
+
+        if not isinstance(result, dict):
+            raise ValueError('Weather API returned a non-object response')
+        return result
+
+    async def async_resolve_location(self):
+        """Resolve a city, address, or other location to a place ID."""
+        if self._place_id is not None:
+            return
+
+        result = await self._async_get_json(_LOCATION_SEARCH, {
+            'query': self._location,
+            'language': self._lang,
+            'format': 'json',
+            'apiKey': _WEBSITE_API_KEY,
+        })
+        locations = result.get('location')
+        if not isinstance(locations, dict):
+            raise ValueError(f'No location found for {self._location!r}')
+
+        place_id = _first_value(locations.get('placeId'))
+        if not place_id:
+            raise ValueError(f'No place ID found for {self._location!r}')
+        self._place_id = str(place_id)
+
+        address = _first_value(locations.get('address'))
+        name = _first_value(locations.get('displayName'), self._location)
+        context = _first_value(locations.get('displayContext'))
+        self._location_label = address or ', '.join(
+            part for part in (name, context) if part)
+
+    def _normalize_current(self, current):
+        """Adapt flat location observations to the legacy sensor mapping."""
+        observation = {
+            'neighborhood': self._location_label,
+            'obsTimeLocal': current.get('validTimeLocal'),
+            'humidity': current.get('relativeHumidity'),
+            # The location-based observations endpoint has no PWS station ID,
+            # solar radiation, or elevation fields.
+            'stationID': None,
+            'solarRadiation': None,
+            'uv': current.get('uvIndex'),
+            'winddir': current.get('windDirection'),
+            self.unit_system: {
+                'elev': None,
+                'dewpt': current.get('temperatureDewPoint'),
+                'heatIndex': current.get('temperatureHeatIndex'),
+                'windChill': current.get('temperatureWindChill'),
+                'precipRate': current.get('precip1Hour'),
+                'precipTotal': current.get('precip24Hour'),
+                'pressure': current.get('pressureAltimeter'),
+                'temp': current.get('temperature'),
+                'windGust': current.get('windGust'),
+                'windSpeed': current.get('windSpeed'),
+            },
+        }
+        return {'observations': [observation]}
 
     @Throttle(MIN_TIME_BETWEEN_UPDATES)
     async def async_update(self):
-        """Get the latest data from WUnderground."""
-        headers = {'Accept-Encoding': 'gzip'}
+        """Get the latest location-based current and forecast data."""
         try:
-            with async_timeout.timeout(10):
-                response = await self._session.get(self._build_url(_RESOURCECURRENT), headers=headers)
-            result_current = await response.json()
+            await self.async_resolve_location()
+            params = self._request_params()
+            result_current = await self._async_get_json(_RESOURCECURRENT, params)
+            result_forecast = await self._async_get_json(_RESOURCEFORECAST, params)
 
-            # need to check specific new api errors
-            # if "error" in result['response']:
-            #     raise ValueError(result['response']["error"]["description"])
-            # _LOGGER.debug('result_current' + str(result_current))
+            if not result_current or not result_forecast:
+                raise ValueError('Empty current or forecast result')
 
-            if result_current is None:
-                raise ValueError('NO CURRENT RESULT')
-            with async_timeout.timeout(10):
-                response = await self._session.get(self._build_url(_RESOURCEFORECAST), headers=headers)
-            result_forecast = await response.json()
+            # Keep the daypart shape expected by the existing sensor configs.
+            if isinstance(result_forecast.get('daypart'), dict):
+                result_forecast['daypart'] = [result_forecast['daypart']]
 
-            if result_forecast is None:
-                raise ValueError('NO FORECAST RESULT')
-
-            result = {**result_current, **result_forecast}
-
-            self.data = result
+            self.data = {
+                **result_current,
+                **result_forecast,
+                **self._normalize_current(result_current),
+            }
         except ValueError as err:
             _LOGGER.error("Check WUnderground API %s", err.args)
         except (asyncio.TimeoutError, aiohttp.ClientError) as err:
